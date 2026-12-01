@@ -1,0 +1,27 @@
+name: Build applet-mitm (AMS 1.12.2)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Clone Atmosphere 1.12.2
+        run: |
+          mkdir -p ref
+          git clone --depth 1 --branch 1.12.2 --recurse-submodules --shallow-submodules \
+            https://github.com/Atmosphere-NX/Atmosphere.git ref/Atmosphere-1.12.2
+
+      - name: Build applet-mitm NSP
+        run: |
+          AMS_TREE=ref/Atmosphere-1.12.2 bash tier4/applet-mitm/build.sh
+
+      - name: Upload built NSP
+        uses: actions/upload-artifact@v4
+        with:
+          name: applet-mitm-micro-wide-ams1.12.2
+          path: tier4/applet-mitm/applet-mitm-Atmosphere-1.12.2.nsp
