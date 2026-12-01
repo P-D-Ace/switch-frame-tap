@@ -7,14 +7,23 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout patched overlay
         uses: actions/checkout@v4
+
+      - name: Fetch v0.7.24-beta6 base and apply patch
+        run: |
+          cp tier4/applet-mitm/source/applet_mitm_overlay.cpp /tmp/applet_mitm_overlay.cpp
+          head -n 3 /tmp/applet_mitm_overlay.cpp
+          git clone --depth 1 --branch v0.7.24-beta6 \
+            https://github.com/TomasUribe/switch-frame-tap.git /tmp/sft-beta6
+          cp /tmp/applet_mitm_overlay.cpp /tmp/sft-beta6/tier4/applet-mitm/source/applet_mitm_overlay.cpp
+          ls -l /tmp/sft-beta6/tier4/applet-mitm/source/applet_mitm_teslageo.hpp
 
       - name: Clone Atmosphere 1.12.2
         run: |
-          mkdir -p ref
+          mkdir -p /tmp/sft-beta6/ref
           git clone --depth 1 --branch 1.12.2 --recurse-submodules --shallow-submodules \
-            https://github.com/Atmosphere-NX/Atmosphere.git ref/Atmosphere-1.12.2
+            https://github.com/Atmosphere-NX/Atmosphere.git /tmp/sft-beta6/ref/Atmosphere-1.12.2
 
       - name: Prepare devkitA64 image with latest libnx
         run: |
@@ -34,10 +43,11 @@ jobs:
 
       - name: Build applet-mitm NSP
         run: |
-          DKP_IMG=sft-dkp:latest AMS_TREE=ref/Atmosphere-1.12.2 bash tier4/applet-mitm/build.sh
+          DKP_IMG=sft-dkp:latest AMS_TREE=/tmp/sft-beta6/ref/Atmosphere-1.12.2 bash /tmp/sft-beta6/tier4/applet-mitm/build.sh
+          cp /tmp/sft-beta6/tier4/applet-mitm/applet-mitm-Atmosphere-1.12.2.nsp ./applet-mitm-Atmosphere-1.12.2.nsp
 
       - name: Upload built NSP
         uses: actions/upload-artifact@v4
         with:
           name: applet-mitm-micro-wide-ams1.12.2
-          path: tier4/applet-mitm/applet-mitm-Atmosphere-1.12.2.nsp
+          path: applet-mitm-Atmosphere-1.12.2.nsp
