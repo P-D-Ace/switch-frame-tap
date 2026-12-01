@@ -1,45 +1,6 @@
 /*
- * v0.7.14: the system overlays in the stream. Off unless config.ini has
- * overlays = 1 (the manager's toggle) or sdmc:/config/switch-frame-tap/
- * overlays.txt exists (test builds); beta.
- *
- * The stream copies the game's own frames, before the console composites
- * anything over them, and the composited screen cannot be read. So the
- * overlays come from their own processes, as the HOME menu's pictures do
- * from vi's:
- *   - overlayDisp (the volume bar, 010000000000100C) draws into a 7680 KB
- *     region: 2 x 1280x720 RGBA8, block-linear, 16-GOB blocks, premultiplied
- *     alpha (probe 1, logs/v0714-ovl1-run1/decoded). The bar sits in the
- *     top-left 448x128 - the first 224 KB of a buffer. It is read 5 times a
- *     second per buffer; when it changed it is copied, and shown for 2.5 s
- *     after its last change (the buffers keep the bar after it fades, so the
- *     content alone cannot say it is gone - probe 2).
- *   - the quick settings panel (hold HOME) is overlayDisp's too: x 816-1279,
- *     the full height, and its pixels clear when it closes (the probe, ovl4) -
- *     shown while they are there, looked at 20 times a second.
- *   - a full-screen one (the power menu: hold POWER) - the same, kept at
- *     half size (a whole buffer does not fit the area).
- *   - Tesla / Ultrahand (nx-ovlloader) draws 2 x 448x720 RGBA4444 (1344 KB,
- *     premultiplied). Its presents come through vi:m (wrapped while this is
- *     on); while it presents, the buffer it last queued is looked at 10 times
- *     a second (30 while its picture keeps changing - someone navigating it)
- *     and converted to RGBA8 when it changed; it is attached only then (attaching stalls it
- *     while a debug event waits; events are answered every 10 ms).
- * Both go into an area of the VIC's own output buffer that streaming does not
- * use (applet_mitm_nv.cpp lends it while the engines are up), double-
- * buffered, un-premultiplied: the VIC blends a slot over the game with
- * straight alpha whatever its factor fields say (the blend card, ovl2). The
- * VIC job adds them as slots 1 and 2 only while they show - with no overlay
- * on screen the job is the same as without this.
- * That area is uncached (the VIC reads it), and the CPU is slow there - ovl3b
- * spent 13% of a core hashing it. Reads, hashes and conversions happen in
- * cached memory (the upper 1 MB of the dmnt:cht bounce); only finished
- * pixels are copied in. overlayDisp has no "frame done" signal: a read that
- * overlapped its drawing gave a torn notification (ovl3b, a dotted icon over
- * the previous picture), so a picture is taken only when a second read 5 ms
- * after the first agrees (reads right after each other can both land in the
- * middle of its drawing - ovl7).
- * No floats are formatted (a stratosphere module has no newlib heap).
+ * v0.7.14: the system overlays in the stream (patched for full-width Micro strip).
+ * Off unless config.ini has overlays = 1 or sdmc:/config/switch-frame-tap/overlays.txt exists.
  */
 #include <stratosphere.hpp>
 #include <cstdio>
@@ -49,6 +10,7 @@
 #include "applet_mitm_uibinder.hpp"
 #include "applet_mitm_ovlprobe.hpp"
 #include "applet_mitm_overlay.hpp"
+#include "applet_mitm_teslageo.hpp"
 #include "vic40_config.hpp"
 
 namespace ams::mitm::applet {
@@ -88,6 +50,11 @@ namespace ams::mitm::applet {
         constexpr size_t TeslaSrcBuf = 6 * TeslaSrcRow;         /* one buffer, 768 rows (672 KB) */
         constexpr size_t TeslaRegion = 2 * TeslaSrcBuf;         /* 1344 KB */
         constexpr size_t TeslaDstRow = 28 * BlockBytes;         /* the same rows in RGBA8 (224 KB) */
+        /* full-width Micro strip: one 128-row band, up to 1920 px (60 RGBA4444 cols -> 120 RGBA8 cols) */
+        constexpr u32 TeslaWideMaxCols = 60;
+        constexpr u32 TeslaWideH = 128;
+        constexpr size_t TeslaWideMaxSrc = TeslaWideMaxCols * BlockBytes;         /* 480 KB */
+        constexpr size_t TeslaWideMaxDst = (2 * TeslaWideMaxCols) * BlockBytes;   /* 960 KB */
         /* the quick settings panel: x 816-1279 (GOB columns 51-79), all six
          * block rows of an overlayDisp buffer */
         constexpr u32 QsX = 816, QsW = 464, QsH = 720, QsCol0 = 51, QsCols = 29;
@@ -104,6 +71,9 @@ namespace ams::mitm::applet {
         constexpr size_t FsBuf = 3 * FsCols * BlockBytes;       /* 960 KB */
         constexpr size_t OdRow = 80 * BlockBytes;               /* one 128-row block row of overlayDisp (640 KB) */
         static_assert(FsBuf <= BigBuf);
+        static_assert(TeslaWideMaxSrc <= TeslaSrcBuf, "wide Tesla band must fit CachedTeslaIn");
+        static_assert(TeslaWideMaxDst <= BigBuf, "wide Tesla band must fit BigBuf");
+        static_assert((TeslaWideMaxCols + 13) / 14 <= 6, "wide Tesla chunks must fit g_tesla_held");
         static_assert(AreaNeeded <= 0x330000, "the overlays must fit the VIC output buffer past the self-tests' 64 KB");
         /* the cached working memory: the bar's corner, one of Tesla's buffers
          * (or a row of the panel), a block row converted, the conversion's
@@ -123,6 +93,11 @@ namespace ams::mitm::applet {
         constinit std::atomic<u32> g_bar_pub{0};
         constinit std::atomic<u64> g_bar_change_tick{0};
         constinit std::atomic<u32> g_tesla_pub{0};
+        struct TeslaDim { u32 w, h, dw, dh; };
+        constinit TeslaDim g_tesla_dim[2] = {
+            { TeslaW, TeslaH, TeslaW, TeslaH },
+            { TeslaW, TeslaH, TeslaW, TeslaH },
+        };
         constinit std::atomic<u32> g_qs_pub{0};
         constinit std::atomic<bool> g_qs_active{false};
         constinit std::atomic<u32> g_fs_pub{0};
@@ -154,6 +129,14 @@ namespace ams::mitm::applet {
             u32 h = 2166136261u;
             for (size_t i = 0; i < n; i += 4) { h = (h ^ (p[i] | (p[i + 1] << 8) | (p[i + 2] << 16) | (static_cast<u32>(p[i + 3]) << 24))) * 16777619u; }
             return h;
+        }
+        bool IsAllZero(const u8 *p, size_t n) {
+            for (size_t i = 0; i + 4 <= n; i += 4) {
+                u32 w = 0;
+                std::memcpy(std::addressof(w), p + i, sizeof(w));
+                if (w != 0) { return false; }
+            }
+            return true;
         }
 
         /* an attached overlay process */
@@ -202,9 +185,29 @@ namespace ams::mitm::applet {
             }
             return 0;
         }
-        /* keep: stay attached without the region (Tesla makes its buffers as it
-         * opens - ovl3d found none 0.3 s in, detached and waited 5 s, and a
-         * menu opened and closed within that never showed) */
+        /* Tesla / Ultrahand layers come in several sizes (teslageo): the
+         * device-shared region whose size matches a known geometry. Returns
+         * the table index, or -1. */
+        int FindTeslaEntry(svc::Handle h, u64 *out_base) {
+            u64 addr = 0;
+            for (u32 guard = 0; guard < 4096; ++guard) {
+                svc::MemoryInfo mi = {};
+                svc::PageInfo pi = {};
+                if (!DbgQuery(h, std::addressof(mi), std::addressof(pi), addr) || mi.size == 0) { break; }
+                const bool dev = (static_cast<u32>(mi.attribute) & svc::MemoryAttribute_DeviceShared) != 0 || mi.device_count != 0;
+                if (dev && (mi.permission & svc::MemoryPermission_Read) != 0) {
+                    const int e = teslageo::FindFirst(mi.size);
+                    if (e >= 0) {
+                        if (out_base != nullptr) { *out_base = mi.base_address; }
+                        return e;
+                    }
+                }
+                const u64 next = mi.base_address + mi.size;
+                if (next <= addr) { break; }
+                addr = next;
+            }
+            return -1;
+        }
         bool Attach(Proc &p, u64 program, u64 region, bool keep = false) {
             if (p.h != svc::InvalidHandle) { return true; }
             if (NowNs() < p.retry_at) { return false; }
@@ -246,13 +249,12 @@ namespace ams::mitm::applet {
             return any;
         }
 
-        /* one 128-row block row of Tesla: RGBA4444 (14 GOB columns, r in the
-         * low nibble of the first byte ... a in the high nibble of the second,
-         * premultiplied) -> straight RGBA8 (28 GOB columns) */
-        void ConvertTeslaRow(const u8 *src, u8 *dst) {
+        /* `cols` (1..14) RGBA4444 GOB columns of one 128-row band -> straight
+         * RGBA8 (2 * cols GOB columns, fits CachedTeslaOut) */
+        void ConvertTeslaCols(const u8 *src, u8 *dst, u32 cols) {
             const u16 *lut_rg = reinterpret_cast<const u16 *>(g_cached + CachedLutRg);
             const u8 *lut_b = g_cached + CachedLutB;
-            for (u32 gx = 0; gx < 14; ++gx) {
+            for (u32 gx = 0; gx < cols; ++gx) {
                 for (u32 gy = 0; gy < 16; ++gy) {
                     const u8 *sg = src + gx * BlockBytes + gy * 512;
                     u8 *dg0 = dst + (2 * gx) * BlockBytes + gy * 512;
@@ -261,8 +263,6 @@ namespace ams::mitm::applet {
                         for (u32 x = 0; x < 32; ++x) {
                             const u8 *s = sg + g_src_off[y][x];
                             const u32 a4 = s[1] >> 4;
-                            /* the tables hold c * 255 / a for every 4-bit pair
-                             * (ovl4 worked it out per pixel: ~2 ms a strip) */
                             const u32 px = a4 == 0 ? 0u : (lut_rg[a4 * 256 + s[0]] | (static_cast<u32>(lut_b[a4 * 16 + (s[1] & 15)]) << 16) | ((a4 * 17) << 24));
                             *reinterpret_cast<u32 *>((x < 16 ? dg0 : dg1) + g_dst_off[y][x & 15]) = px;
                         }
@@ -277,10 +277,7 @@ namespace ams::mitm::applet {
 
         constexpr u64 SettleMs = 5;   /* see Panel */
 
-        /* the volume bar: one buffer's corner a tick (they alternate). When it
-         * differs from the last look it is read again SettleMs later: two
-         * reads that agree are a finished picture (not one being drawn) -
-         * copied in */
+        /* the volume bar */
         constinit u32 g_bar_hash[2] = {}, g_bar_turn = 0;
         constinit bool g_bar_seen[2] = {};
         void StepBar() {
@@ -293,20 +290,19 @@ namespace ams::mitm::applet {
             const u64 va = g_od.base + b * OdBufBytes;
             if (!DbgRead(g_od.h, r0, va, BarBytes)) { Detach(g_od, "read failed"); return; }
             const u32 h = Fnv(r0, BarBytes);
-            if (!g_bar_seen[b]) { g_bar_seen[b] = true; g_bar_hash[b] = h; return; }   /* the first look is not a change */
+            if (!g_bar_seen[b]) { g_bar_seen[b] = true; g_bar_hash[b] = h; return; }
             if (h == g_bar_hash[b]) { return; }
             const u32 pub = g_bar_pub.load(std::memory_order_relaxed);
             Pump(g_od);
             os::SleepThread(TimeSpan::FromMilliSeconds(SettleMs));
             if (!DbgRead(g_od.h, r0, va, BarBytes)) { Detach(g_od, "read failed"); return; }
             if (Fnv(r0, BarBytes) != h) {
-                /* being drawn: it still changes, so what shows stays up */
                 if (pub & 2) { g_bar_change_tick.store(armGetSystemTick(), std::memory_order_relaxed); }
                 return;
             }
             g_bar_hash[b] = h;
             const bool any = Unpremultiply(r0, BarBytes);
-            const u32 di = (pub & 2) ? ((pub & 1) ^ 1) : 0;    /* never the buffer being shown */
+            const u32 di = (pub & 2) ? ((pub & 1) ^ 1) : 0;
             std::memcpy(g_area + OffBar[di], r0, BarBytes);
             armDCacheFlush(g_area + OffBar[di], BarBytes);
             g_bar_change_tick.store(any ? armGetSystemTick() : 0, std::memory_order_relaxed);
@@ -314,8 +310,6 @@ namespace ams::mitm::applet {
             ++g_bar_copies;
         }
 
-        /* is anything drawn in this 8 KB block (a GOB column of a 128-row
-         * block row)? */
         bool BlockShows(u64 buf, u32 brow, u32 col) {
             u8 *p = g_cached + CachedTeslaOut;
             if (!DbgRead(g_od.h, p, buf + (brow * 80 + col) * BlockBytes, BlockBytes)) { return false; }
@@ -323,17 +317,11 @@ namespace ams::mitm::applet {
             return false;
         }
 
-        /* a full-screen overlay - the power menu (hold POWER) dims the whole
-         * screen and puts a dialog in the middle; ovl5 showed only the quick
-         * settings' strip of it. A whole buffer is 3.75 MB and the overlays'
-         * area 3.25 MB, so it is kept at half size: each 2x2 averaged
-         * (premultiplied, then made straight), and the VIC scales it back up -
-         * soft, but all of it. R: the 128-row block row of the input */
         void HalveRow(const u8 *in, u32 R, u8 *dst) {
             for (u32 oy = 0; oy < 64; ++oy) {
                 const u32 Y = R * 64 + oy;
                 if (Y >= FsH) { break; }
-                const u32 iy = 2 * oy;                       /* rows iy, iy + 1 of the input block row - one GOB row */
+                const u32 iy = 2 * oy;
                 const u8 *srow = in + (iy / 8) * 512;
                 const u32 yy = iy % 8;
                 u8 *drow = dst + (Y / 128) * FsCols * BlockBytes + ((Y % 128) / 8) * 512;
@@ -359,8 +347,6 @@ namespace ams::mitm::applet {
             }
         }
 
-        /* a quick check of a read: four 64-bit lanes, so the multiplies
-         * overlap (the panels hash 1.4-3.75 MB a look) */
         u64 Hash64(const u8 *p, size_t n) {
             const u64 *w = reinterpret_cast<const u64 *>(p);
             constexpr u64 K = UINT64_C(0x9E3779B97F4A7C15);
@@ -374,31 +360,14 @@ namespace ams::mitm::applet {
             return a ^ ((b << 16) | (b >> 48)) ^ ((c << 32) | (c >> 32)) ^ ((d << 48) | (d >> 16));
         }
 
-        /* SettleMs: how long a picture must stay put before it is taken.
-         * overlayDisp has no "frame done" signal, and a strip it is drawing
-         * can read the same twice in a row: ovl7 read each strip again at
-         * once (0.1 ms later) and showed dashed text and coloured streaks;
-         * ovl6, whose second read came ~5 ms after the first, showed none */
-
-        /* a panel of overlayDisp's that fills one of the big buffers: the
-         * quick settings (x 816-1279, copied as is) or a full-screen one (the
-         * power menu, halved). It redraws all the time (a highlight pulses).
-         * 20 looks a second, each reading the whole panel from one of
-         * overlayDisp's buffers (1.4 MB, or 3.75 MB for the full screen -
-         * reads run at ~1.7 GB/s, the ovl2 probe) and hashing it by 128-row
-         * strips. A strip that differs from what shows means a new picture or
-         * one being drawn: the panel is read again SettleMs later, and only if
-         * every strip still reads the same is it written - the strips our
-         * hidden buffer does not hold yet - and shown. If it moved, the other
-         * buffer is tried: the one being drawn is not the one on screen. */
         struct Panel {
             const char *name;
-            u32 col0, cols;                          /* GOB columns of an overlayDisp buffer */
-            bool half;                               /* the full screen at half size */
+            u32 col0, cols;
+            bool half;
             std::atomic<u32> *pub;
             std::atomic<bool> *active;
-            u32 turn;                                /* the overlayDisp buffer looked at next */
-            u64 held[2][6];                          /* per buffer of ours: each strip's hash */
+            u32 turn;
+            u64 held[2][6];
             bool held_valid[2];
             u32 copies, torn;
         };
@@ -412,7 +381,6 @@ namespace ams::mitm::applet {
 
         enum class Look { Same, Copied, Moving, Failed };
 
-        /* overlayDisp's buffer b: is there a new picture, and has it settled? */
         Look PanelTry(Panel &p, u32 b) {
             const u64 buf = g_od.base + b * OdBufBytes;
             u8 *in = g_cached + CachedTeslaIn;
@@ -431,15 +399,13 @@ namespace ams::mitm::applet {
             Pump(g_od);
             os::SleepThread(TimeSpan::FromMilliSeconds(SettleMs));
             Pump(g_od);
-            /* every strip again, in the same order: each read the same across
-             * the wait, so the copy is the buffer as it was during it */
             const u32 di = shown ? (si ^ 1) : 0;
             u8 *dst = g_area + OffBig[di];
             for (u32 r = 0; r < 6; ++r) {
                 if (!DbgRead(g_od.h, in, buf + (r * 80 + p.col0) * BlockBytes, row_bytes)) { return Look::Failed; }
                 const u64 h = Hash64(in, row_bytes);
                 if (h != h1[r]) { ++p.torn; return Look::Moving; }
-                if (p.held_valid[di] && p.held[di][r] == h) { continue; }   /* that buffer has this strip already */
+                if (p.held_valid[di] && p.held[di][r] == h) { continue; }
                 if (p.half) { HalveRow(in, r, dst); }
                 else {
                     static_cast<void>(Unpremultiply(in, row_bytes));
@@ -459,7 +425,6 @@ namespace ams::mitm::applet {
             if (PanelTry(p, b) == Look::Moving) { static_cast<void>(PanelTry(p, b ^ 1)); }
         }
 
-        /* is the panel there? (the sample blocks of buffer turn & 1) */
         void PanelWatch(Panel &p, bool shows) {
             if (!shows) {
                 if (p.active->load(std::memory_order_relaxed)) {
@@ -472,7 +437,7 @@ namespace ams::mitm::applet {
             if (!p.active->load(std::memory_order_relaxed)) {
                 PanelReset(p);
                 p.active->store(true, std::memory_order_relaxed);
-                g_tesla_pub.store(0, std::memory_order_relaxed);   /* it takes the big buffers */
+                g_tesla_pub.store(0, std::memory_order_relaxed);
                 LogLine("overlays: %s opened", p.name);
             }
             PanelStep(p);
@@ -494,10 +459,13 @@ namespace ams::mitm::applet {
         constinit u32 g_tesla_gen_seen = 0, g_tesla_hash = 0;
         constinit u64 g_tesla_next_ns = 0, g_tesla_busy_until = 0;
         constinit u32 g_tesla_misses = 0;
-        /* what each of our two Tesla buffers holds, strip by strip */
+        constinit int g_tesla_geo = -1;
+        constinit u32 g_tesla_empty = 0;
         constinit u32 g_tesla_held[2][6] = {};
         constinit bool g_tesla_held_valid[2] = {};
+        constinit bool g_tesla_was_wide = false;
         constinit u32 g_tesla_rows = 0;
+
         void StepTesla() {
             const u64 age = AgoNs(g_tesla_present_tick.load(std::memory_order_relaxed));
             if (age > UINT64_C(2000000000)) {
@@ -506,51 +474,209 @@ namespace ams::mitm::applet {
                 return;
             }
             if (age > TeslaHoldNs) { return; }
-            if (g_qs_active.load(std::memory_order_relaxed) || g_fs_active.load(std::memory_order_relaxed)) { g_tesla_held_valid[0] = g_tesla_held_valid[1] = false; return; }   /* the panel has the buffers */
+            if (g_qs_active.load(std::memory_order_relaxed) || g_fs_active.load(std::memory_order_relaxed)) { g_tesla_held_valid[0] = g_tesla_held_valid[1] = false; return; }
             const u64 now = NowNs();
             if (now < g_tesla_next_ns) { return; }
-            /* 20 looks a second while the menu is moving (someone navigates
-             * it, or Horizon OC's live numbers), 10 while it sits still */
             g_tesla_next_ns = now + (now < g_tesla_busy_until ? UINT64_C(50000000) : UINT64_C(100000000));
             const u32 gen = g_tesla_buffers_gen.load(std::memory_order_relaxed);
-            if (g_tesla.h != svc::InvalidHandle && gen != g_tesla_gen_seen) { g_tesla.base = 0; g_tesla_held_valid[0] = g_tesla_held_valid[1] = false; }   /* new buffers: find them again */
+            if (g_tesla.h != svc::InvalidHandle && gen != g_tesla_gen_seen) {
+                g_tesla.base = 0;
+                g_tesla_geo = -1;
+                g_tesla_empty = 0;
+                g_tesla_held_valid[0] = g_tesla_held_valid[1] = false;
+                g_tesla_was_wide = false;
+            }
             g_tesla_gen_seen = gen;
-            if (g_tesla.h == svc::InvalidHandle && !Attach(g_tesla, TeslaProgramId, TeslaRegion, true)) { return; }
-            if (g_tesla.base == 0) {
-                /* looked for again every look while it presents */
-                g_tesla.base = FindRegion(g_tesla.h, TeslaRegion);
-                if (g_tesla.base == 0) {
-                    if (++g_tesla_misses == 10) { static_cast<void>(FindRegion(g_tesla.h, TeslaRegion, "Tesla (no 1344 KB region after 10 looks)")); }
+            if (g_tesla.h == svc::InvalidHandle) {
+                if (NowNs() < g_tesla.retry_at) { return; }
+                g_tesla.retry_at = NowNs() + UINT64_C(5000000000);
+                const u64 pid = PidOf(TeslaProgramId);
+                if (pid == 0) { return; }
+                svc::Handle h = svc::InvalidHandle;
+                if (const Result rc = svc::DebugActiveProcess(std::addressof(h), pid); R_FAILED(rc)) {
+                    LogLine("overlays: %s (pid %llu) - DebugActiveProcess rc=0x%x", g_tesla.name, static_cast<unsigned long long>(pid), rc.GetValue());
                     return;
                 }
-                if (g_tesla_misses != 0) { LogLine("overlays: Tesla frame buffers at %010llx after %u look(s)", static_cast<unsigned long long>(g_tesla.base), g_tesla_misses); }
-                g_tesla_misses = 0;
+                u32 nev = 0;
+                static_cast<void>(DbgResume(h, std::addressof(nev)));
+                g_tesla.h = h;
+                g_tesla.base = 0;
+                g_tesla_geo = -1;
+                LogLine("overlays: %s attached (pid %llu)", g_tesla.name, static_cast<unsigned long long>(pid));
             }
+            if (g_tesla.base == 0 || g_tesla_geo < 0) {
+                u64 base = 0;
+                const int e = FindTeslaEntry(g_tesla.h, std::addressof(base));
+                if (e < 0) {
+                    if (++g_tesla_misses == 10) {
+                        LogLine("overlays: Tesla (no known frame-buffer region after 10 looks)");
+                        static_cast<void>(FindRegion(g_tesla.h, TeslaRegion, "Tesla regions"));
+                    }
+                    return;
+                }
+                g_tesla.base = base;
+                g_tesla_geo = e;
+                g_tesla_empty = 0;
+                const auto &ge = teslageo::kEntries[e];
+                if (e == 0) {
+                    LogLine("overlays: Tesla frame buffers at %010llx after %u look(s)", static_cast<unsigned long long>(g_tesla.base), g_tesla_misses);
+                } else if (ge.cols >= 40 && ge.bands <= 4 && ge.cols <= TeslaWideMaxCols) {
+                    LogLine("overlays: Tesla frame buffers %ux%u at %010llx - streaming full-width %ux%u strip", ge.w, ge.h, static_cast<unsigned long long>(g_tesla.base), ge.w, TeslaWideH);
+                } else {
+                    LogLine("overlays: Tesla frame buffers %ux%u at %010llx - streaming leftmost 448x720 (auto-wide if top strip)", ge.w, ge.h, static_cast<unsigned long long>(g_tesla.base));
+                }
+                g_tesla_misses = 0;
+                g_tesla_held_valid[0] = g_tesla_held_valid[1] = false;
+            }
+            const auto &geo = teslageo::kEntries[g_tesla_geo];
+            const u64 geo_buf = teslageo::BufOf(geo);
             const u32 slot = g_tesla_slot.load(std::memory_order_relaxed) & 1;
-            const u64 src = g_tesla.base + slot * TeslaSrcBuf;
             u8 *in = g_cached + CachedTeslaIn, *out = g_cached + CachedTeslaOut;
-            /* a menu sits still most of the time: one read, and a conversion
-             * only when the picture changed */
-            if (!DbgRead(g_tesla.h, in, src, TeslaSrcBuf)) { g_tesla.base = 0; return; }   /* its buffers went: find the new ones */
+
+            bool wide = false;
+            const bool fixed_wide = (geo.cols >= 40 && geo.bands <= 4 && geo.cols <= TeslaWideMaxCols);
+            const bool maybe_wide = (geo.cols == 40 && geo.bands == 6);
+            if (fixed_wide) {
+                wide = true;
+                const size_t band_bytes = static_cast<size_t>(geo.cols) * BlockBytes;
+                if (!DbgRead(g_tesla.h, in, g_tesla.base + teslageo::BandSrcOff(slot, geo_buf, geo.cols, 0), band_bytes)) {
+                    g_tesla.base = 0; g_tesla_geo = -1; return;
+                }
+            } else if (maybe_wide) {
+                const size_t band_bytes = static_cast<size_t>(geo.cols) * BlockBytes;
+                if (!DbgRead(g_tesla.h, in, g_tesla.base + teslageo::BandSrcOff(slot, geo_buf, geo.cols, 0), band_bytes)) {
+                    g_tesla.base = 0; g_tesla_geo = -1; return;
+                }
+                if (!IsAllZero(in + TeslaSrcRow, band_bytes - TeslaSrcRow)) {
+                    bool lower_empty = true;
+                    u32 first_nz = 0;
+                    for (u32 r = 1; r < 6; ++r) {
+                        if (!DbgRead(g_tesla.h, out, g_tesla.base + teslageo::BandSrcOff(slot, geo_buf, geo.cols, r), teslageo::kBandBytes)) {
+                            g_tesla.base = 0; g_tesla_geo = -1; return;
+                        }
+                        if (!IsAllZero(out, TeslaSrcRow)) {
+                            lower_empty = false;
+                            first_nz = r;
+                            break;
+                        }
+                    }
+                    if (lower_empty) {
+                        wide = true;
+                    } else {
+                        for (u32 r = 1; r < first_nz; ++r) { std::memset(in + r * TeslaSrcRow, 0, TeslaSrcRow); }
+                        std::memcpy(in + first_nz * TeslaSrcRow, out, TeslaSrcRow);
+                        for (u32 r = first_nz + 1; r < 6; ++r) {
+                            if (!DbgRead(g_tesla.h, in + r * TeslaSrcRow, g_tesla.base + teslageo::BandSrcOff(slot, geo_buf, geo.cols, r), teslageo::kBandBytes)) {
+                                g_tesla.base = 0; g_tesla_geo = -1; return;
+                            }
+                        }
+                    }
+                } else {
+                    for (u32 r = 1; r < 6; ++r) {
+                        if (!DbgRead(g_tesla.h, in + r * TeslaSrcRow, g_tesla.base + teslageo::BandSrcOff(slot, geo_buf, geo.cols, r), teslageo::kBandBytes)) {
+                            g_tesla.base = 0; g_tesla_geo = -1; return;
+                        }
+                    }
+                }
+            } else {
+                for (u32 r = 0; r < 6; ++r) {
+                    if (r < geo.bands) {
+                        if (!DbgRead(g_tesla.h, in + r * TeslaSrcRow, g_tesla.base + teslageo::BandSrcOff(slot, geo_buf, geo.cols, r), teslageo::kBandBytes)) {
+                            g_tesla.base = 0; g_tesla_geo = -1; return;
+                        }
+                    } else {
+                        std::memset(in + r * TeslaSrcRow, 0, TeslaSrcRow);
+                    }
+                }
+            }
             Pump(g_tesla);
-            /* a hash per 128-row strip: Horizon OC's live numbers change
-             * every frame, but only in a strip or two - ovl3f converted the
-             * whole picture each time (6-8 s of CPU a minute) */
+
+            const bool mode_changed = (wide != g_tesla_was_wide);
+            if (mode_changed) {
+                g_tesla_was_wide = wide;
+                g_tesla_held_valid[0] = g_tesla_held_valid[1] = false;
+            }
+
+            if (wide) {
+                const size_t band_bytes = static_cast<size_t>(geo.cols) * BlockBytes;
+                const u32 nchunks = (geo.cols + 13) / 14;
+                u32 rh[6] = {}, h = 2166136261u;
+                for (u32 c = 0; c < nchunks; ++c) {
+                    const u32 col0 = c * 14;
+                    const u32 nc = (geo.cols - col0 < 14) ? (geo.cols - col0) : 14;
+                    rh[c] = Fnv(in + col0 * BlockBytes, static_cast<size_t>(nc) * BlockBytes);
+                    h = (h ^ rh[c]) * 16777619u;
+                }
+                if (IsAllZero(in, band_bytes)) {
+                    if (++g_tesla_empty >= 20) {
+                        const int nxt = teslageo::FindNext(teslageo::RegionOf(geo), g_tesla_geo);
+                        if (nxt >= 0) {
+                            g_tesla_geo = nxt;
+                            g_tesla_empty = 0;
+                            g_tesla_held_valid[0] = g_tesla_held_valid[1] = false;
+                            const auto &ng = teslageo::kEntries[nxt];
+                            LogLine("overlays: Tesla reads empty - trying %ux%u instead", ng.w, ng.h);
+                            return;
+                        }
+                    }
+                } else { g_tesla_empty = 0; }
+
+                const u32 pub = g_tesla_pub.load(std::memory_order_relaxed);
+                if (!mode_changed && (pub & 2) && h == g_tesla_hash) { return; }
+                g_tesla_busy_until = now + UINT64_C(1000000000);
+                const u32 di = (pub & 2) ? ((pub & 1) ^ 1) : 0;
+                u8 *dst = g_area + OffBig[di];
+                for (u32 c = 0; c < nchunks; ++c) {
+                    if (g_tesla_held_valid[di] && g_tesla_held[di][c] == rh[c]) { continue; }
+                    const u32 col0 = c * 14;
+                    const u32 nc = (geo.cols - col0 < 14) ? (geo.cols - col0) : 14;
+                    ConvertTeslaCols(in + col0 * BlockBytes, out, nc);
+                    const size_t dst_off = static_cast<size_t>(2 * col0) * BlockBytes;
+                    const size_t dst_len = static_cast<size_t>(2 * nc) * BlockBytes;
+                    std::memcpy(dst + dst_off, out, dst_len);
+                    armDCacheFlush(dst + dst_off, dst_len);
+                    g_tesla_held[di][c] = rh[c];
+                    ++g_tesla_rows;
+                }
+                const u32 dw = 1280;
+                const u32 dh = (geo.w > 1280) ? (TeslaWideH * 1280 / geo.w) : TeslaWideH;
+                g_tesla_dim[di] = { geo.w, TeslaWideH, dw, dh };
+                g_tesla_held_valid[di] = true;
+                g_tesla_hash = h;
+                g_tesla_pub.store(di | 2u, std::memory_order_release);
+                ++g_tesla_frames;
+                return;
+            }
+
             u32 rh[6], h = 2166136261u;
             for (u32 r = 0; r < 6; ++r) { rh[r] = Fnv(in + r * TeslaSrcRow, TeslaSrcRow); h = (h ^ rh[r]) * 16777619u; }
+            if (IsAllZero(in, TeslaSrcBuf)) {
+                if (++g_tesla_empty >= 20) {
+                    const int nxt = teslageo::FindNext(teslageo::RegionOf(geo), g_tesla_geo);
+                    if (nxt >= 0) {
+                        g_tesla_geo = nxt;
+                        g_tesla_empty = 0;
+                        g_tesla_held_valid[0] = g_tesla_held_valid[1] = false;
+                        const auto &ng = teslageo::kEntries[nxt];
+                        LogLine("overlays: Tesla reads empty - trying %ux%u instead", ng.w, ng.h);
+                        return;
+                    }
+                }
+            } else { g_tesla_empty = 0; }
             const u32 pub = g_tesla_pub.load(std::memory_order_relaxed);
-            if ((pub & 2) && h == g_tesla_hash) { return; }
+            if (!mode_changed && (pub & 2) && h == g_tesla_hash) { return; }
             g_tesla_busy_until = now + UINT64_C(1000000000);
             const u32 di = (pub & 2) ? ((pub & 1) ^ 1) : 0;
             u8 *dst = g_area + OffBig[di];
             for (u32 r = 0; r < 6; ++r) {
-                if (g_tesla_held_valid[di] && g_tesla_held[di][r] == rh[r]) { continue; }   /* that buffer has this strip already */
-                ConvertTeslaRow(in + r * TeslaSrcRow, out);
+                if (g_tesla_held_valid[di] && g_tesla_held[di][r] == rh[r]) { continue; }
+                ConvertTeslaCols(in + r * TeslaSrcRow, out, 14);
                 std::memcpy(dst + r * TeslaDstRow, out, TeslaDstRow);
                 armDCacheFlush(dst + r * TeslaDstRow, TeslaDstRow);
                 g_tesla_held[di][r] = rh[r];
                 ++g_tesla_rows;
             }
+            g_tesla_dim[di] = { TeslaW, TeslaH, TeslaW, TeslaH };
             g_tesla_held_valid[di] = true;
             g_tesla_hash = h;
             g_tesla_pub.store(di | 2u, std::memory_order_release);
@@ -569,7 +695,6 @@ namespace ams::mitm::applet {
             u64 minute = NowNs() + UINT64_C(60000000000);
             for (u32 tick = 0;; ++tick) {
                 os::SleepThread(TimeSpan::FromMilliSeconds(10));
-                /* answer debug events every 10 ms */
                 Pump(g_od);
                 Pump(g_tesla);
                 {
@@ -581,7 +706,6 @@ namespace ams::mitm::applet {
                         continue;
                     }
                     if (!tables) {
-                        /* c * 255 / a for 4-bit c and a (the cached memory is new with each engine setup) */
                         u16 *rg = reinterpret_cast<u16 *>(g_cached + CachedLutRg);
                         u8 *bl = g_cached + CachedLutB;
                         for (u32 a4 = 1; a4 < 16; ++a4) {
@@ -595,15 +719,14 @@ namespace ams::mitm::applet {
                     if ((tick % 10) == 0) {
                         StepBar();
                     }
-                    /* the panels: 20 looks a second */
                     if ((tick % 5) == 0 && g_od.h != svc::InvalidHandle) { StepPanels(); }
-                    StepTesla();   /* it keeps its own pace */
+                    StepTesla();
                     g_work_ns += NowNs() - t0;
                 }
                 if (NowNs() >= minute) {
                     minute = NowNs() + UINT64_C(60000000000);
                     if (g_bar_copies != 0 || g_tesla_frames != 0 || g_qs.copies != 0 || g_fs.copies != 0) {
-                        LogLine("overlays: last minute - volume bar copied %u times, quick settings %u (%u looks caught it being drawn), full-screen %u (%u), Tesla %u frames (%u of their 128-row strips converted), %llu ms of work",
+                        LogLine("overlays: last minute - volume bar copied %u times, quick settings %u (%u looks caught it being drawn), full-screen %u (%u), Tesla %u frames (%u strips/chunks converted), %llu ms of work",
                                 g_bar_copies, g_qs.copies, g_qs.torn, g_fs.copies, g_fs.torn, g_tesla_frames, g_tesla_rows, static_cast<unsigned long long>(g_work_ns / 1000000));
                     }
                     g_bar_copies = g_tesla_frames = g_tesla_rows = 0;
@@ -621,10 +744,6 @@ namespace ams::mitm::applet {
         if (g_armed || probe) { g_ovl_vi_mitm.store(true, std::memory_order_relaxed); }
         if (g_armed) {
             LogLine("overlays: on (%s) - the volume bar, quick settings, power menu and Tesla/Ultrahand in the stream; Tesla's new vi:m sessions are wrapped (never captured)", on ? "config" : "overlays.txt");
-            /* v0.7.23 (#79): Tesla shows in the stream through its vi:m session,
-             * and only a session opened after ours is up passes through us - one
-             * from before (Ultrahand started first) stays invisible until it
-             * opens a new one (another overlay, a reload) */
             if (const u64 pid = PidOf(TeslaProgramId); pid != 0) {
                 LogLine("overlays: Tesla/Ultrahand (pid %llu) started before Switch Frame Tap - it shows in the stream once it opens its display again (switch to another overlay and back)",
                         static_cast<unsigned long long>(pid));
@@ -655,6 +774,8 @@ namespace ams::mitm::applet {
         g_tesla_pub.store(0, std::memory_order_relaxed);
         g_bar_change_tick.store(0, std::memory_order_relaxed);
         g_tesla_held_valid[0] = g_tesla_held_valid[1] = false;
+        g_tesla_was_wide = false;
+        g_tesla_dim[0] = g_tesla_dim[1] = { TeslaW, TeslaH, TeslaW, TeslaH };
         g_qs_pub.store(0, std::memory_order_relaxed);
         g_qs_active.store(false, std::memory_order_relaxed);
         g_fs_pub.store(0, std::memory_order_relaxed);
@@ -693,7 +814,8 @@ namespace ams::mitm::applet {
             static bool said = false;
             if (!said) { said = true; LogLine("overlays: the quick settings are in the stream (first frame)"); }
         } else if (n < max && (tp & 2) && AgoNs(g_tesla_present_tick.load(std::memory_order_relaxed)) < TeslaHoldNs) {
-            out[n++] = { dev + static_cast<u32>(OffBig[tp & 1]), TeslaW, TeslaH, vic::PIXFMT_A8R8G8B8, 0, 0, TeslaW, TeslaH };
+            const TeslaDim &td = g_tesla_dim[tp & 1];
+            out[n++] = { dev + static_cast<u32>(OffBig[tp & 1]), td.w, td.h, vic::PIXFMT_A8R8G8B8, 0, 0, td.dw, td.dh };
             static bool said = false;
             if (!said) { said = true; LogLine("overlays: Tesla is in the stream (first frame)"); }
         }
