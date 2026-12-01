@@ -16,9 +16,24 @@ jobs:
           git clone --depth 1 --branch 1.12.2 --recurse-submodules --shallow-submodules \
             https://github.com/Atmosphere-NX/Atmosphere.git ref/Atmosphere-1.12.2
 
+      - name: Prepare updated devkitA64 image (latest libnx)
+        run: |
+          mkdir -p /tmp/dkp-ctx
+          cat << 'EOF' > /tmp/dkp-ctx/Dockerfile
+          FROM devkitpro/devkita64:latest
+          RUN git config --global --add safe.directory /ams && \
+              (dkp-pacman -Syu --noconfirm || pacman -Syu --noconfirm || true) && \
+              if ! grep -rq FsStorageForBatchRead "${DEVKITPRO}/libnx/include"; then \
+                git clone --depth 1 https://github.com/switchbrew/libnx.git /tmp/libnx && \
+                make -C /tmp/libnx -j$(nproc) install && \
+                rm -rf /tmp/libnx; \
+              fi
+          EOF
+          docker build -t sft-dkp:latest /tmp/dkp-ctx
+
       - name: Build applet-mitm NSP
         run: |
-          AMS_TREE=ref/Atmosphere-1.12.2 bash tier4/applet-mitm/build.sh
+          DKP_IMG=sft-dkp:latest AMS_TREE=ref/Atmosphere-1.12.2 bash tier4/applet-mitm/build.sh
 
       - name: Upload built NSP
         uses: actions/upload-artifact@v4
